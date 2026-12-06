@@ -244,7 +244,11 @@ func TestContainsName(t *testing.T) {
 		{"single name", "goal by messi 45'", "messi", true},
 		{"diacritic in title matched by stripped name", "bayern - müller 67'", normalizeName("Müller"), true},
 		{"diacritic in title matched against vinicius", "real madrid - vinícius jr 89'", normalizeName("Vinícius Jr."), true},
-		{"first-name fallback when surname abbreviated", "vinicius scores for real 89'", normalizeName("Vinícius Junior"), true},
+		{"name suffix ignored for surname", "vinicius scores for real 89'", normalizeName("Vinícius Junior"), true},
+		{"first name alone does not match another player", "mohamed elneny 55'", normalizeName("Mohamed Salah"), false},
+		{"surname is matched as a whole word", "Johnson [1] - 0 Villa 33'", normalizeName("Heung-min Son"), false},
+		{"short surname matches as whole word", "Tottenham [1] - 0 Villa - Son 33'", normalizeName("Heung-min Son"), true},
+		{"hyphenated first name", "Spurs - Heung-min Son 33'", normalizeName("Heung-min Son"), true},
 		{"upper-case title with diacritic", "BAYERN [1] - 0 Dortmund - MÜLLER 67'", normalizeName("Müller"), true},
 	}
 

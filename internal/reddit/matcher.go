@@ -334,40 +334,39 @@ func anyTeamNameInTitle(title string, candidates []string) bool {
 	return false
 }
 
-// containsName checks if a title contains a player name. Both sides are
-// normalized (lowercased, diacritics stripped) before substring matching so
-// that "Müller" → "mller" can still match a title containing "Müller". Falls
-// back to last-name then first-significant-token match because Reddit titles
-// often abbreviate or simplify scorer names (e.g., "Vini Jr" for "Vinícius Jr.",
-// "Nuñez" vs "Núñez").
-func containsName(title, nameNorm string) bool {
-	titleNorm := normalizeName(title)
+// nameSuffixTokens are generational/seniority suffixes that are not part of
+// the surname r/soccer titles use ("Vinícius Jr." is "Vinícius" in titles).
+var nameSuffixTokens = map[string]bool{
+	"jr": true, "sr": true, "junior": true, "senior": true, "ii": true, "iii": true,
+}
 
-	// Full normalized name
-	if strings.Contains(titleNorm, nameNorm) {
-		return true
-	}
+// containsName checks if a title names a player. Both sides are normalized
+// (lowercased, diacritics folded) and compared as whole words, so "son" does
+// not match "Johnson". A title matches on the full name as a phrase or on the
+// surname (the last token that is not a suffix such as "Jr"). A first name on
+// its own never matches: "Mohamed" would match any Mohamed.
+func containsName(title, nameNorm string) bool {
+	titleNorm := " " + strings.Join(strings.Fields(normalizeName(title)), " ") + " "
 
 	parts := strings.Fields(nameNorm)
 	if len(parts) == 0 {
 		return false
 	}
 
-	// Last name (usually the most distinctive token)
-	lastName := parts[len(parts)-1]
-	if len(lastName) > 2 && strings.Contains(titleNorm, lastName) {
+	// Full normalized name as a whole phrase
+	if strings.Contains(titleNorm, " "+strings.Join(parts, " ")+" ") {
 		return true
 	}
 
-	// First significant token (e.g., "vinicius" for "Vinícius Jr."), helps
-	// when titles drop or abbreviate the surname.
-	if len(parts) > 1 {
-		first := parts[0]
-		if len(first) > 3 && strings.Contains(titleNorm, first) {
-			return true
+	// Surname: usually the most distinctive token. A single-token name is its
+	// own surname, so it is covered by the full-name check above and allowed
+	// to be short ("Pedro").
+	for i := len(parts) - 1; i >= 0; i-- {
+		if nameSuffixTokens[parts[i]] {
+			continue
 		}
+		return len(parts[i]) > 2 && strings.Contains(titleNorm, " "+parts[i]+" ")
 	}
-
 	return false
 }
 

@@ -15,9 +15,10 @@ import (
 	"github.com/0xjuanma/golazo/internal/ratelimit"
 )
 
-// ErrBlocked indicates Reddit's edge returned an HTTP 403 (typically the
-// "blocked by network security" interstitial). Returned by Search so callers
-// can react with errors.Is without sniffing HTML response bodies.
+// ErrBlocked indicates Reddit's edge refused the request: an HTTP 403
+// (typically the "blocked by network security" interstitial) or an HTML block
+// page served with a 200. Returned by Search so callers can react with
+// errors.Is without sniffing HTML response bodies.
 var ErrBlocked = errors.New("reddit: blocked (HTTP 403)")
 
 // DebugLogger is a function type for debug logging
@@ -35,6 +36,9 @@ type PublicJSONFetcher struct {
 	httpClient  *http.Client
 	rateLimiter *ratelimit.Limiter
 }
+
+// maxResponseBytes caps how much of a response body is read.
+const maxResponseBytes = 8 << 20
 
 // browserUserAgent is sent on every request. The queue's 30s pacing and
 // cooldown subsume the anti-detection role that User-Agent rotation
@@ -103,17 +107,12 @@ func (f *PublicJSONFetcher) Search(query string, limit int, matchTime time.Time,
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		if resp.StatusCode == http.StatusForbidden {
-			return nil, fmt.Errorf("%w: body: %s", ErrBlocked, string(body))
-		}
-		return nil, fmt.Errorf("reddit API error: status %d, body: %s", resp.StatusCode, string(body))
-	}
-
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
 		return nil, fmt.Errorf("read response: %w", err)
+	}
+	if err := classifyResponse(resp.StatusCode, resp.Header, body, time.Now()); err != nil {
+		return nil, err
 	}
 
 	var searchResp redditSearchResponse

@@ -540,6 +540,40 @@ func TestFindBestMatchTeamNameCollisions(t *testing.T) {
 	}
 }
 
+// TestFindBestMatchRequiresBothTeams: a post naming only one team is accepted
+// only when minute, scorer and score all agree.
+func TestFindBestMatchRequiresBothTeams(t *testing.T) {
+	matchTime := time.Date(2025, 11, 10, 16, 0, 0, 0, time.UTC)
+	post := func(title string) []SearchResult {
+		return []SearchResult{{Title: title, URL: "https://example.com/x", CreatedAt: matchTime.Add(2 * time.Hour), Score: 500}}
+	}
+	goal := GoalInfo{
+		HomeTeam: "Wolves", AwayTeam: "West Ham", ScorerName: "Mateus Mane",
+		Minute: 41, HomeScore: 3, AwayScore: 0, MatchTime: matchTime,
+	}
+
+	tests := []struct {
+		name    string
+		title   string
+		goal    GoalInfo
+		wantHit bool
+	}{
+		{"one team + minute only is rejected", "Wolves goal 41'", goal, false},
+		{"one team + minute + score but no scorer is rejected", "Wolves [3] - 0 Hammers 41'", goal, false},
+		{"one team + minute + scorer but no score is rejected", "Wolves goal - Mane 41'", goal, false},
+		{"one team + minute + scorer + score is accepted", "Wolves [3] - 0 Hammers - Mateus Mane 41'", goal, true},
+		{"both teams + minute is accepted", "Wolves vs West Ham - 41'", goal, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := findBestMatch(post(tt.title), tt.goal)
+			if (got != nil) != tt.wantHit {
+				t.Errorf("findBestMatch(%q) hit = %v, want %v", tt.title, got != nil, tt.wantHit)
+			}
+		})
+	}
+}
+
 func TestFindBestMatchScoreAdvisory(t *testing.T) {
 	matchTime := time.Date(2025, 11, 10, 16, 0, 0, 0, time.UTC)
 	results := []SearchResult{

@@ -122,6 +122,20 @@ func findBestMatch(results []SearchResult, goal GoalInfo) *SearchResult {
 			continue // Must have at least one team name
 		}
 
+		minuteFound := minutePattern.MatchString(result.Title)
+		scoreFound := scorePattern.MatchString(result.Title)
+		scorerFound := false
+		if goal.ScorerName != "" {
+			scorerFound = containsName(titleLower, normalizeName(goal.ScorerName))
+		}
+
+		// r/soccer goal titles name both teams. A post naming only one is
+		// accepted only when the minute, the scorer and the score all agree,
+		// which covers an opponent spelled differently from our data.
+		if !(homeFound && awayFound) && !(minuteFound && scorerFound && scoreFound) {
+			continue
+		}
+
 		if homeFound {
 			score += 10
 		}
@@ -129,26 +143,21 @@ func findBestMatch(results []SearchResult, goal GoalInfo) *SearchResult {
 			score += 10
 		}
 
-		// Check for minute (highly valuable, but strict)
-		minuteFound := minutePattern.MatchString(result.Title)
+		// Minute is highly valuable, but strict
 		if minuteFound {
 			score += 25
 		}
 
-		// Check for score match (advisory bonus only — no penalty)
-		// Score format varies wildly across r/soccer titles (bracketed, spaced,
+		// Score match is an advisory bonus only — no penalty. Score format
+		// varies wildly across r/soccer titles (bracketed, spaced,
 		// contiguous), so a missing match is not strong evidence of a wrong post.
 		// Country + time + scorer carry the matching weight.
-		if scorePattern.MatchString(result.Title) {
+		if scoreFound {
 			score += 20
 		}
 
-		// Check for scorer name if available
-		if goal.ScorerName != "" {
-			scorerNorm := normalizeName(goal.ScorerName)
-			if containsName(titleLower, scorerNorm) {
-				score += 15
-			}
+		if scorerFound {
+			score += 15
 		}
 
 		// Prefer higher Reddit score (upvotes) as tiebreaker

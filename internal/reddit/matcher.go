@@ -61,10 +61,34 @@ var countryAliases = map[string][]string{
 	"north macedonia": {"macedonia"},
 }
 
+// clubAliases maps a normalized club name to spellings seen in real r/soccer
+// goal titles. Only spellings observed in real titles belong here (see
+// testdata/real_titles.txt); the stem "manchester" is deliberately ambiguous
+// and never used on its own.
+var clubAliases = map[string][]string{
+	"manchester united": {"manchester utd"},
+}
+
 // aliasesFor returns the list of alternative normalized names registered for
 // the given normalized team name. Returns nil if no aliases are known.
 func aliasesFor(teamNorm string) []string {
+	if club, ok := clubAliases[teamNorm]; ok {
+		return club
+	}
 	return countryAliases[teamNorm]
+}
+
+// cleanTitle drops invisible format characters (Unicode category Cf: zero
+// width spaces, left-to-right marks, BOM...). Real r/soccer titles contain
+// them, e.g. "Evanilson 10<LRM>'<LRM>", which otherwise separates the minute
+// from its apostrophe.
+func cleanTitle(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // Matcher provides loose matching for Reddit goal post titles.
@@ -109,6 +133,7 @@ func newGoalMatcher(goal GoalInfo) *goalMatcher {
 // score). A true ok does not mean the score reaches minMatchScore.
 func (m *goalMatcher) score(result *SearchResult) (score int, ok bool) {
 	goal := m.goal
+	title := cleanTitle(result.Title)
 
 	// Filter by date: post must be within reasonable time of match
 	// Allow posts from 1 day before to 2 days after the match
@@ -128,19 +153,19 @@ func (m *goalMatcher) score(result *SearchResult) (score int, ok bool) {
 	}
 
 	// Check for team names (required)
-	homeFound := anyTeamNameInTitle(result.Title, m.homeNames)
-	awayFound := anyTeamNameInTitle(result.Title, m.awayNames)
+	homeFound := anyTeamNameInTitle(title, m.homeNames)
+	awayFound := anyTeamNameInTitle(title, m.awayNames)
 
 	if !homeFound && !awayFound {
 		return 0, false // Must have at least one team name
 	}
 
-	minuteFound := m.minute.MatchString(result.Title)
-	scoreFound := m.scorePattern.MatchString(result.Title)
-	scorerFound := m.scorerNorm != "" && containsName(strings.ToLower(result.Title), m.scorerNorm)
+	minuteFound := m.minute.MatchString(title)
+	scoreFound := m.scorePattern.MatchString(title)
+	scorerFound := m.scorerNorm != "" && containsName(strings.ToLower(title), m.scorerNorm)
 
 	// A title that states a different score is about a different goal.
-	if scoreContradicts(result.Title, goal.HomeScore, goal.AwayScore) {
+	if scoreContradicts(title, goal.HomeScore, goal.AwayScore) {
 		return 0, false
 	}
 

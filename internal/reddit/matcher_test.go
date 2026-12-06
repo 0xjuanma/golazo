@@ -82,9 +82,11 @@ func TestBuildMinutePattern(t *testing.T) {
 				"41'", "40'", "42'", "39'", "43'",
 				"Goal 41' by Mane",
 				"41+2'",
+				"Mane 41’", "Mane 41′", // typographic apostrophe and prime
 			},
 			shouldNotMatch: []string{
 				"44'", "37'", "141'",
+				"41", "Wolves 41 West Ham", // bare number without the minute mark
 			},
 		},
 		{
@@ -571,6 +573,32 @@ func TestFindBestMatchRequiresBothTeams(t *testing.T) {
 				t.Errorf("findBestMatch(%q) hit = %v, want %v", tt.title, got != nil, tt.wantHit)
 			}
 		})
+	}
+}
+
+// TestFindBestMatchIgnoresScoreDigitsAsMinute: for a 2' goal the old pattern
+// (apostrophe optional, +/-2 tolerance) read the score digits of
+// "Wolves [3] - 0 West Ham ... 41'" as a minute and pushed the post over the
+// accept threshold. The only minute token in the title is 41'.
+func TestFindBestMatchIgnoresScoreDigitsAsMinute(t *testing.T) {
+	matchTime := time.Date(2025, 11, 10, 16, 0, 0, 0, time.UTC)
+	results := []SearchResult{{
+		Title:     "Wolves [3] - 0 West Ham - Mateus Mane 41'",
+		URL:       "https://example.com/x",
+		CreatedAt: matchTime.Add(2 * time.Hour),
+		Score:     500,
+	}}
+
+	// 1-0 at 2': the title's score, scorer and minute all differ.
+	early := GoalInfo{HomeTeam: "Wolves", AwayTeam: "West Ham", Minute: 2, HomeScore: 1, AwayScore: 0, MatchTime: matchTime}
+	if got := findBestMatch(results, early); got != nil {
+		t.Errorf("2' goal matched a post whose only minute is 41' (via score digits): %q", got.Title)
+	}
+
+	// Control: the same post still matches the goal it describes.
+	right := GoalInfo{HomeTeam: "Wolves", AwayTeam: "West Ham", Minute: 41, HomeScore: 3, AwayScore: 0, MatchTime: matchTime}
+	if got := findBestMatch(results, right); got == nil {
+		t.Error("41' goal should match its own post")
 	}
 }
 

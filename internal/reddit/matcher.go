@@ -366,8 +366,13 @@ func containsName(title, nameNorm string) bool {
 	return false
 }
 
-// buildMinutePattern creates a regex to match a minute in various formats.
-// Matches: "41'", "41" (at word boundary), "41+2'" etc.
+// minuteMark is the apostrophe-like character that ends a minute token in
+// r/soccer goal titles ("41'", "45+2'"). It is required: without it a bare
+// number elsewhere in the title (a score digit, a year) was read as the minute.
+const minuteMark = `['’′]`
+
+// buildMinutePattern creates a regex to match a minute token such as "41'" or
+// "41+2'". The trailing apostrophe is mandatory (see minuteMark).
 // Also checks +/-2 minute tolerance for better matching.
 // If DisplayMinute contains stoppage time (e.g., "45+2'"), also searches for total time (47').
 func buildMinutePattern(goal GoalInfo) *regexp.Regexp {
@@ -377,7 +382,7 @@ func buildMinutePattern(goal GoalInfo) *regexp.Regexp {
 	for offset := -2; offset <= 2; offset++ {
 		targetMinute := minute + offset
 		if targetMinute >= 0 {
-			patterns = append(patterns, `\b`+strconv.Itoa(targetMinute)+`(\+\d+)?'?\b`)
+			patterns = append(patterns, `\b`+strconv.Itoa(targetMinute)+`(\+\d+)?`+minuteMark)
 		}
 	}
 
@@ -398,7 +403,7 @@ func buildMinutePattern(goal GoalInfo) *regexp.Regexp {
 						for offset := -1; offset <= 1; offset++ {
 							targetTotal := totalTime + offset
 							if targetTotal >= 0 && targetTotal != baseMinute { // Avoid duplicate with base minute
-								patterns = append(patterns, `\b`+strconv.Itoa(targetTotal)+`'?\b`)
+								patterns = append(patterns, `\b`+strconv.Itoa(targetTotal)+minuteMark)
 							}
 						}
 					}
@@ -412,7 +417,7 @@ func buildMinutePattern(goal GoalInfo) *regexp.Regexp {
 	compiled, err := regexp.Compile(patternStr)
 	if err != nil {
 		// Fallback to original single minute pattern
-		return regexp.MustCompile(`\b` + strconv.Itoa(minute) + `(\+\d+)?'?\b`)
+		return regexp.MustCompile(`\b` + strconv.Itoa(minute) + `(\+\d+)?` + minuteMark)
 	}
 	return compiled
 }

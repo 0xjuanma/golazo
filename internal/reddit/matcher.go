@@ -73,113 +73,136 @@ func aliasesFor(teamNorm string) []string {
 //   - "Manchester United [2] - 1 Liverpool - Marcus Rashford 67'"
 //   - "Barcelona 0 - [1] Real Madrid - Vinicius Jr 89'"
 
-// findBestMatch finds the best matching search result for a goal.
-// Uses loose matching: checks for team names, minute, and date proximity.
+// minMatchScore is the minimum score a post needs to be accepted for a goal.
+// Team names (20) + minute (25) reaches it; the date bonus and upvotes alone
+// never can.
+const minMatchScore = 45
+
+// goalMatcher scores posts against one goal. The per-goal work (name
+// candidates, minute and score patterns) is done once so a caller can score
+// many posts, or many goals against one listing, without recompiling.
+type goalMatcher struct {
+	goal         GoalInfo
+	homeNames    []string
+	awayNames    []string
+	minute       *regexp.Regexp
+	scorePattern *regexp.Regexp
+	scorerNorm   string
+}
+
+func newGoalMatcher(goal GoalInfo) *goalMatcher {
+	m := &goalMatcher{
+		goal:         goal,
+		homeNames:    teamNameCandidates(goal.HomeTeam, goal.HomeTeamShort),
+		awayNames:    teamNameCandidates(goal.AwayTeam, goal.AwayTeamShort),
+		minute:       buildMinutePattern(goal),
+		scorePattern: buildScorePattern(goal.HomeScore, goal.AwayScore),
+	}
+	if goal.ScorerName != "" {
+		m.scorerNorm = normalizeName(goal.ScorerName)
+	}
+	return m
+}
+
+// score returns how well result matches the goal. ok is false when the post
+// is rejected outright (outside the date window, wrong teams, contradicting
+// score). A true ok does not mean the score reaches minMatchScore.
+func (m *goalMatcher) score(result *SearchResult) (score int, ok bool) {
+	goal := m.goal
+
+	// Filter by date: post must be within reasonable time of match
+	// Allow posts from 1 day before to 2 days after the match
+	if !goal.MatchTime.IsZero() {
+		postDate := result.CreatedAt
+		matchStart := goal.MatchTime.Add(-24 * time.Hour)
+		matchEnd := goal.MatchTime.Add(48 * time.Hour)
+
+		if postDate.Before(matchStart) || postDate.After(matchEnd) {
+			return 0, false // Post is outside the valid date range
+		}
+
+		// Bonus for posts very close to match time (within 12 hours)
+		if postDate.After(goal.MatchTime.Add(-6*time.Hour)) && postDate.Before(goal.MatchTime.Add(12*time.Hour)) {
+			score += 5
+		}
+	}
+
+	// Check for team names (required)
+	homeFound := anyTeamNameInTitle(result.Title, m.homeNames)
+	awayFound := anyTeamNameInTitle(result.Title, m.awayNames)
+
+	if !homeFound && !awayFound {
+		return 0, false // Must have at least one team name
+	}
+
+	minuteFound := m.minute.MatchString(result.Title)
+	scoreFound := m.scorePattern.MatchString(result.Title)
+	scorerFound := m.scorerNorm != "" && containsName(strings.ToLower(result.Title), m.scorerNorm)
+
+	// A title that states a different score is about a different goal.
+	if scoreContradicts(result.Title, goal.HomeScore, goal.AwayScore) {
+		return 0, false
+	}
+
+	// r/soccer goal titles name both teams. A post naming only one is
+	// accepted only when the minute, the scorer and the score all agree,
+	// which covers an opponent spelled differently from our data.
+	if !(homeFound && awayFound) && !(minuteFound && scorerFound && scoreFound) {
+		return 0, false
+	}
+
+	if homeFound {
+		score += 10
+	}
+	if awayFound {
+		score += 10
+	}
+
+	// Minute is highly valuable, but strict
+	if minuteFound {
+		score += 25
+	}
+
+	// Score match is an advisory bonus only — no penalty. Score format
+	// varies wildly across r/soccer titles (bracketed, spaced,
+	// contiguous), so a missing match is not strong evidence of a wrong post.
+	// Country + time + scorer carry the matching weight.
+	if scoreFound {
+		score += 20
+	}
+
+	if scorerFound {
+		score += 15
+	}
+
+	// Prefer higher Reddit score (upvotes) as tiebreaker
+	score += min(result.Score/100, 5) // Max 5 points from upvotes
+
+	return score, true
+}
+
+// findBestMatch finds the best matching search result for a goal, or nil when
+// no post reaches minMatchScore.
 func findBestMatch(results []SearchResult, goal GoalInfo) *SearchResult {
 	if len(results) == 0 {
 		return nil
 	}
 
-	// Candidate name forms for each team (full name, unambiguous stem, short name)
-	homeNames := teamNameCandidates(goal.HomeTeam, goal.HomeTeamShort)
-	awayNames := teamNameCandidates(goal.AwayTeam, goal.AwayTeamShort)
-	minutePattern := buildMinutePattern(goal)
-
-	// Build score pattern for validation (e.g., "1-0", "2-1", etc.)
-	scorePattern := buildScorePattern(goal.HomeScore, goal.AwayScore)
+	matcher := newGoalMatcher(goal)
 
 	var bestMatch *SearchResult
 	bestScore := 0
-
 	for i := range results {
-		result := &results[i]
-		titleLower := strings.ToLower(result.Title)
-
-		score := 0
-
-		// Filter by date: post must be within reasonable time of match
-		// Allow posts from 1 day before to 2 days after the match
-		if !goal.MatchTime.IsZero() {
-			postDate := result.CreatedAt
-			matchStart := goal.MatchTime.Add(-24 * time.Hour)
-			matchEnd := goal.MatchTime.Add(48 * time.Hour)
-
-			if postDate.Before(matchStart) || postDate.After(matchEnd) {
-				continue // Post is outside the valid date range
-			}
-
-			// Bonus for posts very close to match time (within 12 hours)
-			if postDate.After(goal.MatchTime.Add(-6*time.Hour)) && postDate.Before(goal.MatchTime.Add(12*time.Hour)) {
-				score += 5
-			}
-		}
-
-		// Check for team names (required)
-		homeFound := anyTeamNameInTitle(result.Title, homeNames)
-		awayFound := anyTeamNameInTitle(result.Title, awayNames)
-
-		if !homeFound && !awayFound {
-			continue // Must have at least one team name
-		}
-
-		minuteFound := minutePattern.MatchString(result.Title)
-		scoreFound := scorePattern.MatchString(result.Title)
-		scorerFound := false
-		if goal.ScorerName != "" {
-			scorerFound = containsName(titleLower, normalizeName(goal.ScorerName))
-		}
-
-		// A title that states a different score is about a different goal.
-		if scoreContradicts(result.Title, goal.HomeScore, goal.AwayScore) {
-			continue
-		}
-
-		// r/soccer goal titles name both teams. A post naming only one is
-		// accepted only when the minute, the scorer and the score all agree,
-		// which covers an opponent spelled differently from our data.
-		if !(homeFound && awayFound) && !(minuteFound && scorerFound && scoreFound) {
-			continue
-		}
-
-		if homeFound {
-			score += 10
-		}
-		if awayFound {
-			score += 10
-		}
-
-		// Minute is highly valuable, but strict
-		if minuteFound {
-			score += 25
-		}
-
-		// Score match is an advisory bonus only — no penalty. Score format
-		// varies wildly across r/soccer titles (bracketed, spaced,
-		// contiguous), so a missing match is not strong evidence of a wrong post.
-		// Country + time + scorer carry the matching weight.
-		if scoreFound {
-			score += 20
-		}
-
-		if scorerFound {
-			score += 15
-		}
-
-		// Prefer higher Reddit score (upvotes) as tiebreaker
-		score += min(result.Score/100, 5) // Max 5 points from upvotes
-
-		if score > bestScore {
+		score, ok := matcher.score(&results[i])
+		if ok && score > bestScore {
 			bestScore = score
-			bestMatch = result
+			bestMatch = &results[i]
 		}
 	}
 
-	// Require minimum score for a match, with higher requirement for score matches
-	minScore := 45 // Require score match + minute match + team names
-	if bestScore < minScore {
+	if bestScore < minMatchScore {
 		return nil
 	}
-
 	return bestMatch
 }
 

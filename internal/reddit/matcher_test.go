@@ -657,6 +657,39 @@ func TestFindBestMatchRejectsContradictingScore(t *testing.T) {
 	}
 }
 
+// TestGoalMatcherScore pins the scoring weights that findBestMatch is built
+// on, so Piece 2's one-to-one assignment can rely on them.
+func TestGoalMatcherScore(t *testing.T) {
+	matchTime := time.Date(2025, 11, 10, 16, 0, 0, 0, time.UTC)
+	goal := GoalInfo{
+		HomeTeam: "Wolves", AwayTeam: "West Ham", ScorerName: "Mateus Mane",
+		Minute: 41, HomeScore: 3, AwayScore: 0, MatchTime: matchTime,
+	}
+	m := newGoalMatcher(goal)
+
+	full := SearchResult{Title: "Wolves [3] - 0 West Ham - Mateus Mane 41'", CreatedAt: matchTime.Add(2 * time.Hour), Score: 500}
+	// date 5 + teams 20 + minute 25 + score 20 + scorer 15 + upvotes 5
+	if got, ok := m.score(&full); !ok || got != 90 {
+		t.Errorf("full match score = %d, ok=%v; want 90, true", got, ok)
+	}
+
+	late := SearchResult{Title: "Wolves vs West Ham 41'", CreatedAt: matchTime.Add(30 * time.Hour)}
+	// no date bonus, no upvotes: teams 20 + minute 25
+	if got, ok := m.score(&late); !ok || got != 45 {
+		t.Errorf("late post score = %d, ok=%v; want 45, true", got, ok)
+	}
+
+	outside := SearchResult{Title: "Wolves [3] - 0 West Ham 41'", CreatedAt: matchTime.Add(72 * time.Hour)}
+	if _, ok := m.score(&outside); ok {
+		t.Error("post outside the date window must be rejected")
+	}
+
+	other := SearchResult{Title: "Arsenal [3] - 0 Chelsea 41'", CreatedAt: matchTime.Add(time.Hour)}
+	if _, ok := m.score(&other); ok {
+		t.Error("post about other teams must be rejected")
+	}
+}
+
 func TestFindBestMatchScoreAdvisory(t *testing.T) {
 	matchTime := time.Date(2025, 11, 10, 16, 0, 0, 0, time.UTC)
 	results := []SearchResult{

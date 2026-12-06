@@ -17,7 +17,7 @@ import (
 func (m model) handleMainViewKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "j", "down":
-		if m.selected < 3 && !m.mainViewLoading { // 4 menu items: 0, 1, 2, 3
+		if m.selected < 2 && !m.mainViewLoading { // 3 menu items: 0, 1, 2
 			m.selected++
 		}
 	case "k", "up":

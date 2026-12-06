@@ -25,6 +25,7 @@ type SearchResult struct {
 	URL       string // The media URL (video/gif link)
 	PostURL   string // The Reddit post URL
 	Flair     string // e.g., "Media"
+	Domain    string // host Reddit reports for the link, e.g. "streamain.com", "v.redd.it"
 	CreatedAt time.Time
 	Score     int
 }
@@ -32,6 +33,7 @@ type SearchResult struct {
 // redditSearchResponse represents the JSON structure from Reddit's search API.
 type redditSearchResponse struct {
 	Data struct {
+		After    string `json:"after"` // pagination token for the next page; empty on the last page
 		Children []struct {
 			Data redditPost `json:"data"`
 		} `json:"children"`
@@ -80,6 +82,7 @@ func (p *redditPost) toSearchResult() SearchResult {
 		URL:       mediaURL,
 		PostURL:   "https://www.reddit.com" + p.Permalink,
 		Flair:     p.LinkFlairText,
+		Domain:    p.Domain,
 		CreatedAt: time.Unix(int64(p.CreatedUTC), 0),
 		Score:     p.Score,
 	}

@@ -1,6 +1,7 @@
 package reddit
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -130,6 +131,84 @@ func (f *PublicJSONFetcher) Search(query string, limit int, matchTime time.Time,
 	}
 
 	return results, nil
+}
+
+// ListingPage is one page of r/soccer Media posts, newest first.
+type ListingPage struct {
+	// Posts are the Media-flair posts on the page.
+	Posts []SearchResult
+	// Next is the pagination token for the following page; "" on the last page.
+	Next string
+	// OldestCreated is the creation time of the oldest post on the page before
+	// the flair filter, or the zero time for an empty page. Callers use it to
+	// decide when pagination has reached far enough back.
+	OldestCreated time.Time
+}
+
+// Lister fetches recent r/soccer Media posts a page at a time. It is separate
+// from Fetcher so per-goal search fetchers (e.g. OAuthFetcher) are unaffected.
+type Lister interface {
+	Listing(ctx context.Context, after string, limit int) (ListingPage, error)
+}
+
+// Listing fetches one page of the newest Media-flair posts in r/soccer.
+// Unauthenticated, same host, headers and pacing as Search.
+//
+// The endpoint is a flair-filtered search sorted by new (the query syntax
+// Search has always used), so pages hold only Media posts and fewer pages are
+// needed than with the unfiltered /new listing. Whether this endpoint answers
+// from a given IP is checked by the live probe in the collector plan, not here.
+func (f *PublicJSONFetcher) Listing(ctx context.Context, after string, limit int) (ListingPage, error) {
+	f.rateLimiter.Wait()
+
+	q := url.Values{}
+	q.Set("q", "flair:Media")
+	q.Set("restrict_sr", "on")
+	q.Set("sort", "new")
+	q.Set("limit", strconv.Itoa(limit))
+	if after != "" {
+		q.Set("after", after)
+	}
+	listingURL := "https://old.reddit.com/r/soccer/search.json?" + q.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, listingURL, nil)
+	if err != nil {
+		return ListingPage{}, fmt.Errorf("create request: %w", err)
+	}
+	req.Header.Set("User-Agent", browserUserAgent)
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+
+	resp, err := f.httpClient.Do(req)
+	if err != nil {
+		return ListingPage{}, fmt.Errorf("fetch from reddit: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		return ListingPage{}, fmt.Errorf("read response: %w", err)
+	}
+	if err := classifyResponse(resp.StatusCode, resp.Header, body, time.Now()); err != nil {
+		return ListingPage{}, err
+	}
+
+	var parsed redditSearchResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return ListingPage{}, fmt.Errorf("parse response: %w", err)
+	}
+
+	page := ListingPage{Next: parsed.Data.After}
+	for _, child := range parsed.Data.Children {
+		result := child.Data.toSearchResult()
+		if page.OldestCreated.IsZero() || result.CreatedAt.Before(page.OldestCreated) {
+			page.OldestCreated = result.CreatedAt
+		}
+		if result.Flair == "Media" {
+			page.Posts = append(page.Posts, result)
+		}
+	}
+	return page, nil
 }
 
 // Client provides goal replay link fetching from Reddit r/soccer.

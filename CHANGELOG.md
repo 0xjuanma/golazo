@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 ### Changed
+- **World Cup 2026** - Removed the World Cup option from the main menu; the view is no longer reachable from the home screen.
 
 ### Fixed
 

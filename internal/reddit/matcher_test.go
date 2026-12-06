@@ -602,6 +602,57 @@ func TestFindBestMatchIgnoresScoreDigitsAsMinute(t *testing.T) {
 	}
 }
 
+func TestScoreContradicts(t *testing.T) {
+	tests := []struct {
+		name  string
+		title string
+		h, a  int
+		want  bool
+	}{
+		{"same score bracketed", "Australia [1] - 0 Türkiye - Irankunda 27'", 1, 0, false},
+		{"same score contiguous", "Wolves 3-0 West Ham - Mane 41'", 3, 0, false},
+		{"same score parenthesised", "Wolves (3) - 0 West Ham 41'", 3, 0, false},
+		{"different score bracketed", "Australia [1] - 0 Türkiye - Irankunda 27'", 2, 0, true},
+		{"different score contiguous", "Wolves 3-0 West Ham - Mane 41'", 3, 1, true},
+		{"no score in title is advisory", "Wolves vs West Ham - Mane 41'", 3, 0, false},
+		{"two pairs (aggregate) is not judged", "Wolves [3] - 0 West Ham (agg 4-2) 41'", 5, 5, false},
+		{"date is not a score", "Wolves vs West Ham 2025-11-10 - Mane 41'", 3, 0, false},
+		{"zero zero goal context", "Wolves [1] - 0 West Ham 41'", 0, 0, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := scoreContradicts(tt.title, tt.h, tt.a); got != tt.want {
+				t.Errorf("scoreContradicts(%q, %d, %d) = %v, want %v", tt.title, tt.h, tt.a, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestFindBestMatchRejectsContradictingScore: same teams, same minute and
+// scorer, but the post is about a different goal (different running score).
+func TestFindBestMatchRejectsContradictingScore(t *testing.T) {
+	matchTime := time.Date(2025, 11, 10, 16, 0, 0, 0, time.UTC)
+	results := []SearchResult{{
+		Title:     "Wolves [3] - 0 West Ham - Mateus Mane 41'",
+		URL:       "https://example.com/x",
+		CreatedAt: matchTime.Add(2 * time.Hour),
+		Score:     500,
+	}}
+	base := GoalInfo{HomeTeam: "Wolves", AwayTeam: "West Ham", ScorerName: "Mateus Mane", Minute: 41, MatchTime: matchTime}
+
+	same := base
+	same.HomeScore, same.AwayScore = 3, 0
+	if findBestMatch(results, same) == nil {
+		t.Error("post with the matching score should match")
+	}
+
+	other := base
+	other.HomeScore, other.AwayScore = 2, 0
+	if got := findBestMatch(results, other); got != nil {
+		t.Errorf("post stating 3-0 must not match a 2-0 goal, got %q", got.Title)
+	}
+}
+
 func TestFindBestMatchScoreAdvisory(t *testing.T) {
 	matchTime := time.Date(2025, 11, 10, 16, 0, 0, 0, time.UTC)
 	results := []SearchResult{

@@ -129,6 +129,11 @@ func findBestMatch(results []SearchResult, goal GoalInfo) *SearchResult {
 			scorerFound = containsName(titleLower, normalizeName(goal.ScorerName))
 		}
 
+		// A title that states a different score is about a different goal.
+		if scoreContradicts(result.Title, goal.HomeScore, goal.AwayScore) {
+			continue
+		}
+
 		// r/soccer goal titles name both teams. A post naming only one is
 		// accepted only when the minute, the scorer and the score all agree,
 		// which covers an opponent spelled differently from our data.
@@ -441,6 +446,29 @@ func buildScorePattern(homeScore, awayScore int) *regexp.Regexp {
 		return regexp.MustCompile(regexp.QuoteMeta(h + "-" + a))
 	}
 	return compiled
+}
+
+// reTitleScore finds "H - A" score pairs, tolerating the bracket/paren
+// wrappers r/soccer uses ("[1] - 0", "1 - (0)"). A pair must not be glued to
+// other digits or hyphens, so a date like "2025-11-10" is not read as a score.
+var reTitleScore = regexp.MustCompile(`(?:^|[^\d-])[\[\(]?(\d{1,2})[\]\)]?\s*-\s*[\[\(]?(\d{1,2})[\]\)]?(?:[^\d-]|$)`)
+
+// scoreContradicts reports whether title states a score that differs from
+// (home, away). It is deliberately narrow: only a title with exactly one
+// parseable score pair can contradict. A title with no pair (formats vary
+// wildly) or several pairs (e.g. an aggregate in parentheses) is never
+// rejected here; the score then stays an advisory bonus in findBestMatch.
+func scoreContradicts(title string, home, away int) bool {
+	pairs := reTitleScore.FindAllStringSubmatch(title, -1)
+	if len(pairs) != 1 {
+		return false
+	}
+	h, errH := strconv.Atoi(pairs[0][1])
+	a, errA := strconv.Atoi(pairs[0][2])
+	if errH != nil || errA != nil {
+		return false
+	}
+	return h != home || a != away
 }
 
 // MatchConfidence represents how confident we are in a match.

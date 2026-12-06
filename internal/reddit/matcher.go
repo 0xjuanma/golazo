@@ -2,6 +2,7 @@ package reddit
 
 import (
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -79,9 +80,9 @@ func findBestMatch(results []SearchResult, goal GoalInfo) *SearchResult {
 		return nil
 	}
 
-	// Normalize team names for comparison
-	homeNorm := normalizeTeamName(goal.HomeTeam)
-	awayNorm := normalizeTeamName(goal.AwayTeam)
+	// Candidate name forms for each team (full name, unambiguous stem, short name)
+	homeNames := teamNameCandidates(goal.HomeTeam, goal.HomeTeamShort)
+	awayNames := teamNameCandidates(goal.AwayTeam, goal.AwayTeamShort)
 	minutePattern := buildMinutePattern(goal)
 
 	// Build score pattern for validation (e.g., "1-0", "2-1", etc.)
@@ -114,8 +115,8 @@ func findBestMatch(results []SearchResult, goal GoalInfo) *SearchResult {
 		}
 
 		// Check for team names (required)
-		homeFound := containsTeamName(titleLower, homeNorm)
-		awayFound := containsTeamName(titleLower, awayNorm)
+		homeFound := anyTeamNameInTitle(result.Title, homeNames)
+		awayFound := anyTeamNameInTitle(result.Title, awayNames)
 
 		if !homeFound && !awayFound {
 			continue // Must have at least one team name
@@ -191,8 +192,11 @@ func normalizeTeamNameUncached(name string) string {
 		norm = strings.TrimPrefix(norm, prefix)
 	}
 
-	// Remove common suffixes
-	suffixes := []string{" fc", " cf", " sc", " afc", " united", " city"}
+	// Remove common suffixes. " united"/" city" are deliberately NOT stripped
+	// here: doing so collapsed Manchester United and Manchester City into the
+	// same "manchester". teamNameCandidates adds the stripped stem back as a
+	// separate candidate only where it is unambiguous.
+	suffixes := []string{" fc", " cf", " sc", " afc"}
 	for _, suffix := range suffixes {
 		norm = strings.TrimSuffix(norm, suffix)
 	}
@@ -241,42 +245,78 @@ func containsTeamName(title, teamNorm string) bool {
 	return false
 }
 
-// containsTeamNameExact is the original substring/word-matching logic, without
-// alias expansion. Kept separate so containsTeamName can layer alias lookup on
-// top without duplicating the matching strategy.
+// containsTeamNameExact reports whether teamNorm appears in title as a whole
+// word or whole contiguous phrase, without alias expansion. Kept separate so
+// containsTeamName can layer alias lookup on top.
+//
+// Matching is on word boundaries, not substrings, and a multi-word name must
+// match as a whole: "real madrid" does not match "Real Sociedad", and "roma"
+// does not match "Romania".
 func containsTeamNameExact(title, teamNorm string) bool {
-	// Normalize the title for comparison (handles "FC Barcelona" -> "barcelona")
-	titleNorm := normalizeTeamName(title)
+	want := strings.Join(strings.Fields(teamNorm), " ")
+	if want == "" {
+		return false
+	}
+	return strings.Contains(" "+titleWords(title)+" ", " "+want+" ")
+}
 
-	// First try exact match on normalized title
-	if strings.Contains(titleNorm, teamNorm) {
-		return true
+// titleWords folds diacritics, lowercases, drops punctuation (so "d'Ivoire"
+// becomes "divoire", consistent with normalizeTeamName) and collapses
+// whitespace. The result is padded with spaces by callers to do whole-word
+// phrase matching.
+func titleWords(title string) string {
+	s := strings.ToLower(foldDiacritics(title))
+	s = reNonAlphanumSpace.ReplaceAllString(s, "")
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// ambiguousStems are club-name stems that, once " united"/" city" is removed,
+// would refer to more than one club. They are never used as stand-alone
+// candidates.
+var ambiguousStems = map[string]bool{
+	"manchester": true,
+	"sheffield":  true,
+	"bristol":    true,
+}
+
+// minShortNameLen avoids using very short provider abbreviations as match
+// candidates.
+const minShortNameLen = 3
+
+// teamNameCandidates returns the normalized name forms to look for in a post
+// title for one team: the full normalized name, the name without a trailing
+// " united"/" city" when that stem is unambiguous (r/soccer titles often say
+// "Leeds" for "Leeds United"), and the provider's short name when given.
+func teamNameCandidates(fullName, shortName string) []string {
+	full := normalizeTeamName(fullName)
+	var out []string
+	add := func(c string) {
+		if c == "" || slices.Contains(out, c) {
+			return
+		}
+		out = append(out, c)
 	}
 
-	// Try matching individual words (for multi-word team names)
-	words := strings.Fields(teamNorm)
-	if len(words) > 1 {
-		// Check if significant words are present
-		for _, word := range words {
-			if len(word) > 3 && strings.Contains(titleNorm, word) {
-				return true
-			}
+	add(full)
+	for _, suffix := range []string{" united", " city"} {
+		if stem := strings.TrimSuffix(full, suffix); stem != full && !ambiguousStems[stem] {
+			add(stem)
 		}
 	}
-
-	// Also check original title (case-insensitive) for better coverage
-	titleLower := strings.ToLower(title)
-	if strings.Contains(titleLower, teamNorm) {
-		return true
+	if short := normalizeTeamName(shortName); len(short) >= minShortNameLen {
+		add(short)
 	}
+	return out
+}
 
-	// Check individual words in original title too
-	for _, word := range words {
-		if len(word) > 3 && strings.Contains(titleLower, word) {
+// anyTeamNameInTitle reports whether any candidate (with alias expansion)
+// appears in title.
+func anyTeamNameInTitle(title string, candidates []string) bool {
+	for _, c := range candidates {
+		if containsTeamName(title, c) {
 			return true
 		}
 	}
-
 	return false
 }
 
@@ -401,12 +441,8 @@ const (
 
 // CalculateConfidence returns the confidence level for a match.
 func CalculateConfidence(result SearchResult, goal GoalInfo) MatchConfidence {
-	titleLower := strings.ToLower(result.Title)
-	homeNorm := normalizeTeamName(goal.HomeTeam)
-	awayNorm := normalizeTeamName(goal.AwayTeam)
-
-	hasHome := containsTeamName(titleLower, homeNorm)
-	hasAway := containsTeamName(titleLower, awayNorm)
+	hasHome := anyTeamNameInTitle(result.Title, teamNameCandidates(goal.HomeTeam, goal.HomeTeamShort))
+	hasAway := anyTeamNameInTitle(result.Title, teamNameCandidates(goal.AwayTeam, goal.AwayTeamShort))
 	hasMinute := buildMinutePattern(goal).MatchString(result.Title)
 
 	if hasHome && hasAway && hasMinute {

@@ -22,8 +22,8 @@ func TestNormalizeTeamName(t *testing.T) {
 		{"AS prefix removed", "AS Roma", "roma"},
 		{"FC suffix removed", "Liverpool FC", "liverpool"},
 		{"CF suffix removed", "Valencia CF", "valencia"},
-		{"United suffix removed", "Manchester United", "manchester"},
-		{"City suffix removed", "Manchester City", "manchester"},
+		{"United suffix kept", "Manchester United", "manchester united"},
+		{"City suffix kept", "Manchester City", "manchester city"},
 		{"special chars removed", "Atlético Madrid", "atletico madrid"},
 		{"accented chars removed", "São Paulo", "sao paulo"},
 		{"multiple normalizations", "FC Zürich", "zurich"},
@@ -210,6 +210,13 @@ func TestContainsTeamName(t *testing.T) {
 		{"country alias usa -> united states", "united states 3-0 mexico", normalizeTeamName("USA"), true},
 		{"club name with country word should not over-match alias", "korea university 2-1 seoul fc", normalizeTeamName("Galatasaray"), false},
 		{"no alias expansion for clubs", "real madrid 1-0 barcelona", normalizeTeamName("Türkiye"), false},
+		{"multi-word name does not match on one shared word", "Real Sociedad [1] - 0 Getafe - Oyarzabal 12'", normalizeTeamName("Real Madrid"), false},
+		{"multi-word name matches as a whole phrase", "Real Madrid [1] - 0 Getafe - Vinicius 12'", normalizeTeamName("Real Madrid"), true},
+		{"short name is not a substring of a longer word", "Romania 2-0 Kosovo", normalizeTeamName("Roma"), false},
+		{"short name matches as a whole word", "Roma 2-0 Lazio", normalizeTeamName("AS Roma"), true},
+		{"city club does not match united post", "Manchester United [2] - 1 Liverpool - Rashford 67'", normalizeTeamName("Manchester City"), false},
+		{"united club does not match city post", "Manchester City [2] - 1 Arsenal - Haaland 34'", normalizeTeamName("Manchester United"), false},
+		{"punctuation around the name", "Wolves, [3] - 0 West Ham", "wolves", true},
 	}
 
 	for _, tt := range tests {
@@ -430,6 +437,109 @@ func TestFindBestMatch(t *testing.T) {
 // minute + scorer evidence is still selected even when the score string in the
 // title doesn't match (since r/soccer titles often use bracketed formats that
 // the matcher cannot perfectly parse). Score is an advisory bonus, not a gate.
+func TestTeamNameCandidates(t *testing.T) {
+	tests := []struct {
+		name  string
+		full  string
+		short string
+		want  []string
+	}{
+		{"plain club", "Wolves", "", []string{"wolves"}},
+		{"united stem added when unambiguous", "Leeds United", "", []string{"leeds united", "leeds"}},
+		{"city stem added when unambiguous", "Leicester City", "", []string{"leicester city", "leicester"}},
+		{"ambiguous manchester stem not added", "Manchester United", "", []string{"manchester united"}},
+		{"ambiguous manchester city stem not added", "Manchester City", "", []string{"manchester city"}},
+		{"ambiguous sheffield stem not added", "Sheffield United", "", []string{"sheffield united"}},
+		{"short name added", "Manchester City", "Man City", []string{"manchester city", "man city"}},
+		{"short name equal to full is deduplicated", "Wolves", "Wolves", []string{"wolves"}},
+		{"too-short abbreviation ignored", "Manchester City", "MC", []string{"manchester city"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := teamNameCandidates(tt.full, tt.short)
+			if len(got) != len(tt.want) {
+				t.Fatalf("teamNameCandidates(%q, %q) = %v, want %v", tt.full, tt.short, got, tt.want)
+			}
+			for i := range got {
+				if got[i] != tt.want[i] {
+					t.Errorf("teamNameCandidates(%q, %q) = %v, want %v", tt.full, tt.short, got, tt.want)
+					break
+				}
+			}
+		})
+	}
+}
+
+// TestFindBestMatchTeamNameCollisions covers the false positives that came
+// from substring/any-word team matching and from collapsing both Manchester
+// clubs into "manchester". Each post has the right minute and a plausible
+// date, so only the team names can reject it.
+func TestFindBestMatchTeamNameCollisions(t *testing.T) {
+	matchTime := time.Date(2025, 11, 10, 16, 0, 0, 0, time.UTC)
+	post := func(title string) []SearchResult {
+		return []SearchResult{{Title: title, URL: "https://example.com/x", CreatedAt: matchTime.Add(2 * time.Hour), Score: 500}}
+	}
+
+	tests := []struct {
+		name    string
+		title   string
+		goal    GoalInfo
+		wantHit bool
+	}{
+		{
+			name:  "Real Madrid goal does not match a Real Sociedad post",
+			title: "Real Sociedad [1] - 0 Getafe - Oyarzabal 12'",
+			goal: GoalInfo{HomeTeam: "Real Madrid", AwayTeam: "Celta Vigo", Minute: 12,
+				HomeScore: 1, AwayScore: 0, MatchTime: matchTime},
+			wantHit: false,
+		},
+		{
+			name:  "Manchester City goal does not match a Manchester United post",
+			title: "Manchester United [2] - 1 Liverpool - Rashford 67'",
+			goal: GoalInfo{HomeTeam: "Manchester City", AwayTeam: "Wolves", Minute: 67,
+				HomeScore: 2, AwayScore: 1, MatchTime: matchTime},
+			wantHit: false,
+		},
+		{
+			name:  "Roma goal does not match a Romania post",
+			title: "Romania [1] - 0 Kosovo - Dragus 30'",
+			goal: GoalInfo{HomeTeam: "AS Roma", AwayTeam: "Genoa", Minute: 30,
+				HomeScore: 1, AwayScore: 0, MatchTime: matchTime},
+			wantHit: false,
+		},
+		{
+			name:  "Manchester City goal matches its own post",
+			title: "Manchester City [2] - 1 Arsenal - Haaland 34'",
+			goal: GoalInfo{HomeTeam: "Manchester City", AwayTeam: "Arsenal", Minute: 34,
+				HomeScore: 2, AwayScore: 1, MatchTime: matchTime},
+			wantHit: true,
+		},
+		{
+			name:  "Leeds United goal matches a post that says Leeds",
+			title: "Leeds [2] - 1 Everton - Piroe 51'",
+			goal: GoalInfo{HomeTeam: "Leeds United", AwayTeam: "Everton", Minute: 51,
+				HomeScore: 2, AwayScore: 1, MatchTime: matchTime},
+			wantHit: true,
+		},
+		{
+			name:  "short name is used when the full name is absent from the title",
+			title: "Man City [2] - 1 Arsenal - Haaland 34'",
+			goal: GoalInfo{HomeTeam: "Manchester City", HomeTeamShort: "Man City", AwayTeam: "Arsenal", Minute: 34,
+				HomeScore: 2, AwayScore: 1, MatchTime: matchTime},
+			wantHit: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := findBestMatch(post(tt.title), tt.goal)
+			if (got != nil) != tt.wantHit {
+				t.Errorf("findBestMatch(%q) hit = %v, want %v", tt.title, got != nil, tt.wantHit)
+			}
+		})
+	}
+}
+
 func TestFindBestMatchScoreAdvisory(t *testing.T) {
 	matchTime := time.Date(2025, 11, 10, 16, 0, 0, 0, time.UTC)
 	results := []SearchResult{

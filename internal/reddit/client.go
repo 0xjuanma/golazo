@@ -221,6 +221,8 @@ type Client struct {
 	cache       *GoalLinkCache
 	debugLogger DebugLogger // Optional debug logger function
 
+	listing listingState
+
 	queueOnce sync.Once
 	queue     *goalQueue
 }
@@ -420,6 +422,18 @@ func (c *Client) searchForGoalOnce(goal GoalInfo) (*GoalLink, error) {
 			goal.AwayTeam, aliases, goal.MatchID, goal.Minute))
 	}
 
+	// Resolve from the shared recent-posts page when it can answer; this is
+	// what keeps the request count independent of the number of goals.
+	if m, handled, lerr := c.matchFromListing(goal); lerr != nil {
+		return nil, lerr
+	} else if handled {
+		c.DebugLog(fmt.Sprintf("Reddit listing resolved goal %d:%d: found=%v", goal.MatchID, goal.Minute, m != nil))
+		if m == nil {
+			return nil, nil
+		}
+		return goalLinkFrom(goal, m), nil
+	}
+
 	query := buildGoalQuery(goal)
 	c.DebugLog(fmt.Sprintf("Reddit search query: %q for goal %d:%d (%s %d-%d %s)",
 		query, goal.MatchID, goal.Minute, goal.HomeTeam, goal.HomeScore, goal.AwayScore, goal.AwayTeam))
@@ -457,6 +471,11 @@ func (c *Client) searchForGoalOnce(goal GoalInfo) (*GoalLink, error) {
 
 	c.DebugLog(fmt.Sprintf("Found goal link for %d:%d: %s (post: %s)",
 		goal.MatchID, goal.Minute, match.URL, match.PostURL))
+	return goalLinkFrom(goal, match), nil
+}
+
+// goalLinkFrom builds the cacheable link for goal from its matched post.
+func goalLinkFrom(goal GoalInfo, match *SearchResult) *GoalLink {
 	return &GoalLink{
 		MatchID:   goal.MatchID,
 		Minute:    goal.Minute,
@@ -464,7 +483,7 @@ func (c *Client) searchForGoalOnce(goal GoalInfo) (*GoalLink, error) {
 		Title:     match.Title,
 		PostURL:   match.PostURL,
 		FetchedAt: time.Now(),
-	}, nil
+	}
 }
 
 // retrySearchForGoal re-searches once with the scorer token dropped from the

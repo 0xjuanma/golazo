@@ -438,7 +438,14 @@ func (c *Client) searchForGoalOnce(goal GoalInfo) (*GoalLink, error) {
 		goal.MatchID, goal.Minute, goal.HomeScore, goal.AwayScore, match != nil))
 
 	if match == nil && goal.ScorerName != "" {
-		match = c.retrySearchForGoal(goal)
+		var retryErr error
+		match, retryErr = c.retrySearchForGoal(goal)
+		// A block or rate limit on the retry must reach the queue so it starts
+		// its cooldown; swallowing it made the goal look "not found" (cached
+		// for NotFoundTTL) and let the next goal fire into the same block.
+		if retryErr != nil && (errors.Is(retryErr, ErrBlocked) || errors.Is(retryErr, ErrRateLimited)) {
+			return nil, retryErr
+		}
 	}
 
 	if match == nil {
@@ -466,7 +473,7 @@ func (c *Client) searchForGoalOnce(goal GoalInfo) (*GoalLink, error) {
 // findBestMatch is re-run against the original goal (ScorerName intact, not
 // the relaxed one), so a scorer name that still appears incidentally in a
 // relaxed-query result's title earns its normal matcher bonus.
-func (c *Client) retrySearchForGoal(goal GoalInfo) *SearchResult {
+func (c *Client) retrySearchForGoal(goal GoalInfo) (*SearchResult, error) {
 	relaxed := goal
 	relaxed.ScorerName = ""
 	query := buildGoalQuery(relaxed)
@@ -476,14 +483,14 @@ func (c *Client) retrySearchForGoal(goal GoalInfo) *SearchResult {
 	results, err := c.fetcher.Search(query, 15, goal.MatchTime, "relevance")
 	if err != nil {
 		c.DebugLog(fmt.Sprintf("Reddit relaxed retry failed for query %q: %v", query, err))
-		return nil
+		return nil, err
 	}
 	c.DebugLog(fmt.Sprintf("Reddit relaxed retry returned %d results for query %q", len(results), query))
 
 	match := findBestMatch(results, goal)
 	c.DebugLog(fmt.Sprintf("findBestMatch result for relaxed retry on goal %d:%d: %v",
 		goal.MatchID, goal.Minute, match != nil))
-	return match
+	return match, nil
 }
 
 // buildGoalQuery returns the single Reddit search query for a goal:

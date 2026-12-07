@@ -380,3 +380,68 @@ func TestQueueBackoffResetsOnSuccess(t *testing.T) {
 			delta, time.Duration(lo), time.Duration(hi))
 	}
 }
+
+// TestQueueCooldownOnRateLimited: a 429 pauses the queue like a block does,
+// and a Retry-After longer than the computed cooldown wins.
+func TestQueueCooldownOnRateLimited(t *testing.T) {
+	hook := &recordingFetchHook{errors: []error{&RateLimitedError{RetryAfter: 3 * time.Hour}}}
+	cache := newTestCache(t)
+	q := newGoalQueue(hook.fetch, cache, nil, time.Millisecond, time.Minute, nil)
+
+	replies := make(chan GoalResult, 2)
+	q.Enqueue(GoalInfo{MatchID: 1, Minute: 1}, replies)
+	q.Enqueue(GoalInfo{MatchID: 1, Minute: 2}, replies)
+	for i := 0; i < 2; i++ {
+		select {
+		case <-replies:
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for reply %d", i)
+		}
+	}
+
+	if calls := atomic.LoadInt32(&hook.callCount); calls != 1 {
+		t.Errorf("fetch attempts = %d, want 1 (the second goal is dropped in cooldown)", calls)
+	}
+	q.mu.Lock()
+	until := q.cooldownUntil
+	q.mu.Unlock()
+	if d := time.Until(until); d < 2*time.Hour+50*time.Minute {
+		t.Errorf("cooldown = %v, want at least the 3h Retry-After", d)
+	}
+	if got := cache.Get(GoalLinkKey{MatchID: 1, Minute: 1}); got != nil {
+		t.Errorf("a rate-limited goal must not be cached, got %+v", got)
+	}
+}
+
+// The interval is a minimum gap: jitter may only lengthen it.
+func TestQueueJitteredIntervalStaysWithinBounds(t *testing.T) {
+	q := newGoalQueue(func(GoalInfo) (*GoalLink, error) { return nil, nil }, newTestCache(t), nil, 100*time.Second, time.Hour, nil)
+	lo := 100 * time.Second
+	hi := time.Duration(float64(100*time.Second) * (1 + intervalJitterFrac))
+	distinct := map[time.Duration]bool{}
+	for i := 0; i < 200; i++ {
+		d := q.jitteredInterval()
+		if d < lo || d > hi {
+			t.Fatalf("jittered interval %v outside [%v, %v]", d, lo, hi)
+		}
+		distinct[d] = true
+	}
+	if len(distinct) < 2 {
+		t.Error("interval is not jittered")
+	}
+}
+
+// TestDefaultsAreConservative pins the pacing this branch deliberately widened,
+// so loosening it again is a conscious decision.
+func TestDefaultsAreConservative(t *testing.T) {
+	if QueueInterval < 90*time.Second {
+		t.Errorf("QueueInterval = %v, want >= 90s", QueueInterval)
+	}
+	if CooldownPeriod < 30*time.Minute {
+		t.Errorf("CooldownPeriod = %v, want >= 30m", CooldownPeriod)
+	}
+	f := NewPublicJSONFetcher()
+	if f.rateLimiter == nil {
+		t.Fatal("no limiter")
+	}
+}

@@ -59,7 +59,10 @@ func NewPublicJSONFetcher() *PublicJSONFetcher {
 				IdleConnTimeout:     90 * time.Second,
 			},
 		},
-		rateLimiter: ratelimit.NewFromRate(10), // 10 requests per minute for public API
+		// One request per QueueInterval, for every caller: the per-goal search,
+		// its relaxed retry and the listing all go through this limiter, so no
+		// two Reddit requests from this process are ever closer than that.
+		rateLimiter: ratelimit.New(QueueInterval),
 	}
 }
 

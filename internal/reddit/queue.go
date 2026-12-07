@@ -13,26 +13,36 @@ import (
 // production code paths.
 const (
 	// QueueInterval is the minimum gap between successive fetch attempts the
-	// queue worker will perform against Reddit. 30s is conservative; bursts
-	// against Reddit's edge are the failure mode this queue exists to avoid.
-	QueueInterval = 30 * time.Second
+	// queue worker will perform against Reddit. Bursts against Reddit's edge
+	// are the failure mode this queue exists to avoid, and a user's own IP
+	// takes the block, so the gap is deliberately wide: 90s (with jitter, see
+	// intervalJitterFrac). It also paces the relaxed retry, because the
+	// public fetcher's own limiter uses this same interval.
+	QueueInterval = 90 * time.Second
 
 	// CooldownPeriod is the base cooldown the queue pauses fetching for after
-	// an ErrBlocked response from Reddit. Repeated blocks grow this
+	// an ErrBlocked or rate-limited (429) response from Reddit. A first
+	// block is usually not cleared within minutes, so the base is 30m rather
+	// than a few minutes that would retry straight back into it. Repeated blocks grow this
 	// exponentially (see nextCooldown) up to maxBackoffMultiplier, since a
 	// single fixed window isn't reliably enough to clear an IP-level block
 	// that recurs shortly after the previous cooldown elapsed.
-	CooldownPeriod = 10 * time.Minute
+	CooldownPeriod = 30 * time.Minute
 
 	// maxBackoffMultiplier caps exponential backoff growth at 2^(n-1) times
-	// CooldownPeriod, i.e. 32x at n=6 (~5h20m on the 10m base) — long enough
+	// CooldownPeriod, i.e. 16x at n=5 (8h on the 30m base) — long enough
 	// to stop hammering a persistent block, short enough that a multi-day
 	// block still gets periodically retried.
-	maxBackoffMultiplier = 6
+	maxBackoffMultiplier = 5
 
 	// backoffJitterFrac is the +/- fraction of the computed backoff duration
 	// randomized in, so concurrent installs don't all retry in lockstep.
 	backoffJitterFrac = 0.2
+
+	// intervalJitterFrac is the maximum fraction added to the fetch interval,
+	// randomized per wait, so requests don't arrive on a fixed-cadence
+	// signature while the interval remains a minimum.
+	intervalJitterFrac = 0.2
 )
 
 // fetchFunc is the search hook the queue worker calls per goal. Injected so
@@ -114,6 +124,13 @@ func newGoalQueue(fetch fetchFunc, cache *GoalLinkCache, log DebugLogger, interv
 // nextCooldown computes the next cooldown duration using exponential backoff
 // with jitter, based on how many consecutive ErrBlocked responses have been
 // seen (including this one). Must be called with q.mu held.
+// jitteredInterval returns the fetch interval lengthened by up to
+// intervalJitterFrac. It only ever adds, so QueueInterval stays a true minimum
+// gap between requests.
+func (q *goalQueue) jitteredInterval() time.Duration {
+	return time.Duration(float64(q.interval) * (1 + intervalJitterFrac*rand.Float64()))
+}
+
 func (q *goalQueue) nextCooldown() time.Duration {
 	q.consecutiveBlocks++
 	mult := min(q.consecutiveBlocks, maxBackoffMultiplier)
@@ -184,7 +201,7 @@ func (q *goalQueue) run() {
 		// gate applies to every fetch, not only the first, so the queue's
 		// rate-limit guarantee holds even after a cache-hit-skipped item.
 		if !lastFetch.IsZero() {
-			if wait := q.interval - time.Since(lastFetch); wait > 0 {
+			if wait := q.jitteredInterval() - time.Since(lastFetch); wait > 0 {
 				time.Sleep(wait)
 			}
 		}
@@ -192,9 +209,14 @@ func (q *goalQueue) run() {
 		link, err := q.fetch(item.goal)
 		lastFetch = time.Now()
 
-		if err != nil && errors.Is(err, ErrBlocked) {
+		if err != nil && (errors.Is(err, ErrBlocked) || errors.Is(err, ErrRateLimited)) {
 			q.mu.Lock()
 			cooldown := q.nextCooldown()
+			// A 429 says how long to wait; never come back sooner than that.
+			var rl *RateLimitedError
+			if errors.As(err, &rl) && rl.RetryAfter > cooldown {
+				cooldown = rl.RetryAfter
+			}
 			q.cooldownUntil = time.Now().Add(cooldown)
 			state := queueState{CooldownUntil: q.cooldownUntil, ConsecutiveBlocks: q.consecutiveBlocks}
 			q.mu.Unlock()

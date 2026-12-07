@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **World Cup 2026** - Removed the World Cup option from the main menu; the view is no longer reachable from the home screen.
+- **Reddit goal-link retrieval** — requests are spaced 90s apart with jitter, cooldowns start at 30 minutes, 429 and block pages now trigger them, and one cached page of recent posts serves many goals.
+- **Reddit goal-link matching** — stricter title matching (whole-word team names, both teams required, score contradictions rejected) to avoid wrong clips.
 
 ### Fixed
 

@@ -1,6 +1,7 @@
 package reddit
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,9 +16,10 @@ import (
 	"github.com/0xjuanma/golazo/internal/ratelimit"
 )
 
-// ErrBlocked indicates Reddit's edge returned an HTTP 403 (typically the
-// "blocked by network security" interstitial). Returned by Search so callers
-// can react with errors.Is without sniffing HTML response bodies.
+// ErrBlocked indicates Reddit's edge refused the request: an HTTP 403
+// (typically the "blocked by network security" interstitial) or an HTML block
+// page served with a 200. Returned by Search so callers can react with
+// errors.Is without sniffing HTML response bodies.
 var ErrBlocked = errors.New("reddit: blocked (HTTP 403)")
 
 // DebugLogger is a function type for debug logging
@@ -35,6 +37,9 @@ type PublicJSONFetcher struct {
 	httpClient  *http.Client
 	rateLimiter *ratelimit.Limiter
 }
+
+// maxResponseBytes caps how much of a response body is read.
+const maxResponseBytes = 8 << 20
 
 // browserUserAgent is sent on every request. The queue's 30s pacing and
 // cooldown subsume the anti-detection role that User-Agent rotation
@@ -54,7 +59,10 @@ func NewPublicJSONFetcher() *PublicJSONFetcher {
 				IdleConnTimeout:     90 * time.Second,
 			},
 		},
-		rateLimiter: ratelimit.NewFromRate(10), // 10 requests per minute for public API
+		// One request per QueueInterval, for every caller: the per-goal search,
+		// its relaxed retry and the listing all go through this limiter, so no
+		// two Reddit requests from this process are ever closer than that.
+		rateLimiter: ratelimit.New(QueueInterval),
 	}
 }
 
@@ -103,17 +111,12 @@ func (f *PublicJSONFetcher) Search(query string, limit int, matchTime time.Time,
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		if resp.StatusCode == http.StatusForbidden {
-			return nil, fmt.Errorf("%w: body: %s", ErrBlocked, string(body))
-		}
-		return nil, fmt.Errorf("reddit API error: status %d, body: %s", resp.StatusCode, string(body))
-	}
-
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
 		return nil, fmt.Errorf("read response: %w", err)
+	}
+	if err := classifyResponse(resp.StatusCode, resp.Header, body, time.Now()); err != nil {
+		return nil, err
 	}
 
 	var searchResp redditSearchResponse
@@ -133,12 +136,92 @@ func (f *PublicJSONFetcher) Search(query string, limit int, matchTime time.Time,
 	return results, nil
 }
 
+// ListingPage is one page of r/soccer Media posts, newest first.
+type ListingPage struct {
+	// Posts are the Media-flair posts on the page.
+	Posts []SearchResult
+	// Next is the pagination token for the following page; "" on the last page.
+	Next string
+	// OldestCreated is the creation time of the oldest post on the page before
+	// the flair filter, or the zero time for an empty page. Callers use it to
+	// decide when pagination has reached far enough back.
+	OldestCreated time.Time
+}
+
+// Lister fetches recent r/soccer Media posts a page at a time. It is separate
+// from Fetcher so per-goal search fetchers (e.g. OAuthFetcher) are unaffected.
+type Lister interface {
+	Listing(ctx context.Context, after string, limit int) (ListingPage, error)
+}
+
+// Listing fetches one page of the newest Media-flair posts in r/soccer.
+// Unauthenticated, same host, headers and pacing as Search.
+//
+// The endpoint is a flair-filtered search sorted by new (the query syntax
+// Search has always used), so pages hold only Media posts and fewer pages are
+// needed than with the unfiltered /new listing. Whether this endpoint answers
+// from a given IP is checked by the live probe in the collector plan, not here.
+func (f *PublicJSONFetcher) Listing(ctx context.Context, after string, limit int) (ListingPage, error) {
+	f.rateLimiter.Wait()
+
+	q := url.Values{}
+	q.Set("q", "flair:Media")
+	q.Set("restrict_sr", "on")
+	q.Set("sort", "new")
+	q.Set("limit", strconv.Itoa(limit))
+	if after != "" {
+		q.Set("after", after)
+	}
+	listingURL := "https://old.reddit.com/r/soccer/search.json?" + q.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, listingURL, nil)
+	if err != nil {
+		return ListingPage{}, fmt.Errorf("create request: %w", err)
+	}
+	req.Header.Set("User-Agent", browserUserAgent)
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+
+	resp, err := f.httpClient.Do(req)
+	if err != nil {
+		return ListingPage{}, fmt.Errorf("fetch from reddit: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		return ListingPage{}, fmt.Errorf("read response: %w", err)
+	}
+	if err := classifyResponse(resp.StatusCode, resp.Header, body, time.Now()); err != nil {
+		return ListingPage{}, err
+	}
+
+	var parsed redditSearchResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return ListingPage{}, fmt.Errorf("parse response: %w", err)
+	}
+
+	page := ListingPage{Next: parsed.Data.After}
+	for _, child := range parsed.Data.Children {
+		result := child.Data.toSearchResult()
+		if page.OldestCreated.IsZero() || result.CreatedAt.Before(page.OldestCreated) {
+			page.OldestCreated = result.CreatedAt
+		}
+		if result.Flair == "Media" {
+			page.Posts = append(page.Posts, result)
+		}
+	}
+	return page, nil
+}
+
 // Client provides goal replay link fetching from Reddit r/soccer.
 // Uses Reddit's public JSON API for goal link retrieval.
 type Client struct {
 	fetcher     Fetcher // Reddit public API fetcher
 	cache       *GoalLinkCache
 	debugLogger DebugLogger // Optional debug logger function
+
+	listing listingState
 
 	queueOnce sync.Once
 	queue     *goalQueue
@@ -339,6 +422,18 @@ func (c *Client) searchForGoalOnce(goal GoalInfo) (*GoalLink, error) {
 			goal.AwayTeam, aliases, goal.MatchID, goal.Minute))
 	}
 
+	// Resolve from the shared recent-posts page when it can answer; this is
+	// what keeps the request count independent of the number of goals.
+	if m, handled, lerr := c.matchFromListing(goal); lerr != nil {
+		return nil, lerr
+	} else if handled {
+		c.DebugLog(fmt.Sprintf("Reddit listing resolved goal %d:%d: found=%v", goal.MatchID, goal.Minute, m != nil))
+		if m == nil {
+			return nil, nil
+		}
+		return goalLinkFrom(goal, m), nil
+	}
+
 	query := buildGoalQuery(goal)
 	c.DebugLog(fmt.Sprintf("Reddit search query: %q for goal %d:%d (%s %d-%d %s)",
 		query, goal.MatchID, goal.Minute, goal.HomeTeam, goal.HomeScore, goal.AwayScore, goal.AwayTeam))
@@ -360,7 +455,14 @@ func (c *Client) searchForGoalOnce(goal GoalInfo) (*GoalLink, error) {
 		goal.MatchID, goal.Minute, goal.HomeScore, goal.AwayScore, match != nil))
 
 	if match == nil && goal.ScorerName != "" {
-		match = c.retrySearchForGoal(goal)
+		var retryErr error
+		match, retryErr = c.retrySearchForGoal(goal)
+		// A block or rate limit on the retry must reach the queue so it starts
+		// its cooldown; swallowing it made the goal look "not found" (cached
+		// for NotFoundTTL) and let the next goal fire into the same block.
+		if retryErr != nil && (errors.Is(retryErr, ErrBlocked) || errors.Is(retryErr, ErrRateLimited)) {
+			return nil, retryErr
+		}
 	}
 
 	if match == nil {
@@ -369,6 +471,11 @@ func (c *Client) searchForGoalOnce(goal GoalInfo) (*GoalLink, error) {
 
 	c.DebugLog(fmt.Sprintf("Found goal link for %d:%d: %s (post: %s)",
 		goal.MatchID, goal.Minute, match.URL, match.PostURL))
+	return goalLinkFrom(goal, match), nil
+}
+
+// goalLinkFrom builds the cacheable link for goal from its matched post.
+func goalLinkFrom(goal GoalInfo, match *SearchResult) *GoalLink {
 	return &GoalLink{
 		MatchID:   goal.MatchID,
 		Minute:    goal.Minute,
@@ -376,7 +483,7 @@ func (c *Client) searchForGoalOnce(goal GoalInfo) (*GoalLink, error) {
 		Title:     match.Title,
 		PostURL:   match.PostURL,
 		FetchedAt: time.Now(),
-	}, nil
+	}
 }
 
 // retrySearchForGoal re-searches once with the scorer token dropped from the
@@ -388,7 +495,7 @@ func (c *Client) searchForGoalOnce(goal GoalInfo) (*GoalLink, error) {
 // findBestMatch is re-run against the original goal (ScorerName intact, not
 // the relaxed one), so a scorer name that still appears incidentally in a
 // relaxed-query result's title earns its normal matcher bonus.
-func (c *Client) retrySearchForGoal(goal GoalInfo) *SearchResult {
+func (c *Client) retrySearchForGoal(goal GoalInfo) (*SearchResult, error) {
 	relaxed := goal
 	relaxed.ScorerName = ""
 	query := buildGoalQuery(relaxed)
@@ -398,14 +505,14 @@ func (c *Client) retrySearchForGoal(goal GoalInfo) *SearchResult {
 	results, err := c.fetcher.Search(query, 15, goal.MatchTime, "relevance")
 	if err != nil {
 		c.DebugLog(fmt.Sprintf("Reddit relaxed retry failed for query %q: %v", query, err))
-		return nil
+		return nil, err
 	}
 	c.DebugLog(fmt.Sprintf("Reddit relaxed retry returned %d results for query %q", len(results), query))
 
 	match := findBestMatch(results, goal)
 	c.DebugLog(fmt.Sprintf("findBestMatch result for relaxed retry on goal %d:%d: %v",
 		goal.MatchID, goal.Minute, match != nil))
-	return match
+	return match, nil
 }
 
 // buildGoalQuery returns the single Reddit search query for a goal:

@@ -310,3 +310,67 @@ func TestSearchForGoalOnceNoFallbackWhenScorerAlreadyEmpty(t *testing.T) {
 			len(fetcher.queries), fetcher.queries)
 	}
 }
+
+// scriptedFetcher returns, per Search call index, a canned error (when set) or
+// result set, so a test can make only the relaxed retry fail.
+type scriptedFetcher struct {
+	errs    []error
+	results [][]SearchResult
+	calls   int
+}
+
+func (s *scriptedFetcher) Search(string, int, time.Time, string) ([]SearchResult, error) {
+	i := s.calls
+	s.calls++
+	if i < len(s.errs) && s.errs[i] != nil {
+		return nil, s.errs[i]
+	}
+	if i < len(s.results) {
+		return s.results[i], nil
+	}
+	return nil, nil
+}
+
+// TestSearchForGoalOnceSurfacesBlockFromRelaxedRetry: a block (or 429) on the
+// retry request used to be swallowed into "not found", so the queue never
+// started its cooldown and the goal was negative-cached. It must reach the
+// caller.
+func TestSearchForGoalOnceSurfacesBlockFromRelaxedRetry(t *testing.T) {
+	goal := GoalInfo{MatchID: 9, HomeTeam: "Wolves", AwayTeam: "West Ham", ScorerName: "Mateus Mane",
+		HomeScore: 3, Minute: 41, MatchTime: time.Now()}
+
+	for name, retryErr := range map[string]error{
+		"blocked":      fmt.Errorf("%w: html", ErrBlocked),
+		"rate limited": &RateLimitedError{RetryAfter: time.Minute},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &scriptedFetcher{errs: []error{nil, retryErr}}
+			c := NewClientWithFetcher(f, &GoalLinkCache{links: make(map[string]GoalLink)})
+
+			link, err := c.searchForGoalOnce(goal)
+			if link != nil || err == nil {
+				t.Fatalf("got (%v, %v), want the retry error", link, err)
+			}
+			if !errors.Is(err, ErrBlocked) && !errors.Is(err, ErrRateLimited) {
+				t.Errorf("err = %v, want a block or rate-limit error", err)
+			}
+			if f.calls != 2 {
+				t.Errorf("Search called %d times, want 2", f.calls)
+			}
+		})
+	}
+}
+
+// TestSearchForGoalOnceStillTreatsOtherRetryErrorsAsNotFound keeps the old
+// behavior for ordinary failures: only block/429 abort.
+func TestSearchForGoalOnceStillTreatsOtherRetryErrorsAsNotFound(t *testing.T) {
+	goal := GoalInfo{MatchID: 9, HomeTeam: "Wolves", AwayTeam: "West Ham", ScorerName: "Mateus Mane",
+		HomeScore: 3, Minute: 41, MatchTime: time.Now()}
+	f := &scriptedFetcher{errs: []error{nil, errors.New("timeout")}}
+	c := NewClientWithFetcher(f, &GoalLinkCache{links: make(map[string]GoalLink)})
+
+	link, err := c.searchForGoalOnce(goal)
+	if link != nil || err != nil {
+		t.Fatalf("got (%v, %v), want (nil, nil)", link, err)
+	}
+}
